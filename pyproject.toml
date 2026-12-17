@@ -2,12 +2,13 @@
 name = "hkex"
 version = "0.1.0"
 description = "下载 HKEX 每日印花税汇率原始表格并上传 SMB"
-readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "requests>=2.32",
     "python-dotenv>=1.0",
     "smbprotocol>=1.17.0",
+    "playwright>=1.49",
+    "paramiko>=3.4",
 ]
 
 [project.scripts]
