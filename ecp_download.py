@@ -65,8 +65,15 @@ CONNECT_URL = "https://connect.hkex.com.hk/"
 ECP_URL = "https://connect-ecp.hkex.com.hk"
 DOWNLOAD_CORNER_URL = f"{ECP_URL}/UI/download_corner"
 
+_CTF_SUBJECT = "CTF Closing Price File"
+
+# 港股 16:30 收市，CTF Closing Price File 需收市后才会生成；收市前跳过该类型。
+# 香港无夏令时，固定 UTC+8，避免依赖 tzdata。
+_HK_TZ = dt.timezone(dt.timedelta(hours=8), "HKT")
+_CTF_CLOSE_HKT = dt.time(16, 25)
+
 TARGET_SUBJECTS = (
-    "CTF Closing Price File",
+    _CTF_SUBJECT,
     "Closing Price File for SSE",
     "Closing Price File for SZSE",
 )
@@ -114,6 +121,20 @@ def _is_connect_app(url: str) -> bool:
 
 def _is_ecp_app(url: str) -> bool:
     return "connect-ecp.hkex.com.hk" in url.lower()
+
+
+def _should_skip_before_close(subject: str, now: dt.datetime | None = None) -> bool:
+    """港股收市（HKT 16:30）前，CTF Closing Price File 尚未生成，应跳过。
+
+    仅对 CTF 类型生效；SSE/SZSE 为内地收市价文件，不受此时间限制。
+    `now` 可注入以便测试；缺省取当前香港时间。
+    """
+    if subject != _CTF_SUBJECT:
+        return False
+    current = now if now is not None else dt.datetime.now(_HK_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=_HK_TZ)
+    return current.astimezone(_HK_TZ).time() < _CTF_CLOSE_HKT
 
 
 # ── OTP（POP3）────────────────────────────────────────────────────────────────
@@ -776,7 +797,15 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             await _open_download_corner(page, dumper)
 
             results = []
+            skipped: list[str] = []
             for subject in TARGET_SUBJECTS:
+                if _should_skip_before_close(subject):
+                    logger.info(
+                        "[下载] 港股未收市（%s HKT 前 CTF 文件尚未生成），跳过该类型: %s",
+                        _CTF_CLOSE_HKT.strftime("%H:%M"), subject,
+                    )
+                    skipped.append(subject)
+                    continue
                 results.append(await _download_one(page, subject, out_dir, dumper))
         except Exception:
             # 失败时也要留下现场 DOM（若页面仍可用）
@@ -786,7 +815,12 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 logger.debug("[dump] 失败现场 capture 异常: %s", exc)
             raise
 
-        return {"ok": True, "results": results, "output_dir": str(out_dir)}
+        return {
+            "ok": True,
+            "results": results,
+            "skipped": skipped,
+            "output_dir": str(out_dir),
+        }
     finally:
         dumper.flush()
         if context:
@@ -806,6 +840,10 @@ def _notify(success: bool, result: dict | None, error: BaseException | None) -> 
         return
     lines = [f"【ECP 收市价文件下载】{'成功' if success else '失败'}"]
     if result:
+        for subject in result.get("skipped") or []:
+            lines.append(
+                f"  - 跳过 {subject}: 港股未收市（{_CTF_CLOSE_HKT.strftime('%H:%M')} HKT 前尚未生成）"
+            )
         for r in result["results"]:
             lines.append(
                 f"  - {r['subject']} {r['date']}: {r['path']} ({r['bytes']} 字节)"
