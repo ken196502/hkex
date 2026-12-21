@@ -21,7 +21,8 @@
     ECP_SFTP_SSE_DIR                    Closing Price File for SSE 的远端目录名
     ECP_SFTP_SZSE_DIR                   Closing Price File for SZSE 的远端目录名
 
-每个文件下载成功后上传到 SFTP：<远端同名目录>/<YYYYMMDD>/<同名文件>。
+每个文件下载成功后先解压，再把解压出的文件上传到 SFTP：
+<远端同名目录>/<YYYYMMDD>/<解压后的文件名>。
 任何一步失败都抛错并以退出码 1 结束；不使用兜底。
 """
 
@@ -35,8 +36,10 @@ import os
 import poplib
 import posixpath
 import re
+import shutil
 import sys
 import time
+import zipfile
 from email import message_from_bytes
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -450,6 +453,39 @@ def _upload_to_sftp(local_path: Path, remote_dir: str) -> str:
     return remote_path
 
 
+# ── 解压 ──────────────────────────────────────────────────────────────────────
+
+
+def _extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
+    """把 zip 安全解压到 dest_dir，返回解压出的文件列表（按压缩包内顺序）。
+
+    跳过目录项；拒绝 zip-slip（成员路径逃出 dest_dir）；解压文件为空直接抛错。
+    任何一步失败都抛错，不静默跳过。
+    """
+    extracted: list[Path] = []
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            target = (dest_root / info.filename).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise RuntimeError(
+                    f"[解压] zip 成员路径越界，拒绝解压: {info.filename} ({zip_path})"
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            size = target.stat().st_size
+            if size == 0:
+                raise RuntimeError(f"[解压] 解压文件为空: {target}")
+            logger.info("[解压] %s -> %s (%d 字节)", info.filename, target, size)
+            extracted.append(target)
+    if not extracted:
+        raise RuntimeError(f"[解压] zip 内没有可解压的文件: {zip_path}")
+    return extracted
+
+
 # ── 导航与下载 ────────────────────────────────────────────────────────────────
 
 
@@ -539,19 +575,24 @@ async def _download_one(
         raise RuntimeError(f"下载文件不是 zip: {dest}")
     logger.info("[下载] 完成: %s (%d 字节)", dest, size)
 
-    # 下载成功后上传 SFTP：<远端同名目录>/<YYYYMMDD>/<同名文件>
+    # 下载成功后解压，把解压出的文件（而非 zip 本身）上传 SFTP：
+    # <远端同名目录>/<YYYYMMDD>/<解压后的文件名>
+    extracted = _extract_zip(dest, day_dir)
     sftp_dir_key = _SFTP_DIR_ENV_KEY.get(subject)
     if not sftp_dir_key:
         raise RuntimeError(f"未配置 SFTP 远端目录映射: {subject}")
     remote_dir = posixpath.join(_require_env(sftp_dir_key), date_str.replace("-", ""))
-    remote_path = _upload_to_sftp(dest, remote_dir)
+    remote_paths: list[str] = []
+    for local_file in extracted:
+        remote_paths.append(_upload_to_sftp(local_file, remote_dir))
+        logger.info("[下载] 解压文件上传完成: %s -> %s", local_file.name, remote_paths[-1])
 
     return {
         "subject": subject,
         "date": date_str,
         "path": str(dest),
         "bytes": size,
-        "sftp": remote_path,
+        "sftp": remote_paths,
     }
 
 
@@ -768,8 +809,9 @@ def _notify(success: bool, result: dict | None, error: BaseException | None) -> 
         for r in result["results"]:
             lines.append(
                 f"  - {r['subject']} {r['date']}: {r['path']} ({r['bytes']} 字节)"
-                + (f" -> SFTP {r['sftp']}" if r.get("sftp") else "")
             )
+            for remote in r.get("sftp") or []:
+                lines.append(f"      -> SFTP {remote}")
     if error:
         lines.append(f"错误: {type(error).__name__}: {error}")
     log_path = log_file_path()
