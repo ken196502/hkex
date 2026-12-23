@@ -569,14 +569,18 @@ async def _download_one(
     cell = await _wait_subject(page, subject)
     safe_name = re.sub(r"[^A-Za-z0-9]+", "_", subject).strip("_")
 
-    # 读取同一行的 "Last Available Date" 作为下载日期
+    # 读取同一行的 "Time"（页面发布时间，HK Time）与 "Last Available Date"（下载日期）
     row = cell.locator("xpath=ancestor::tr[1]")
     cells = await row.locator("td").all_inner_texts()
     if len(cells) < 3:
         raise RuntimeError(f"文件行结构异常: {subject} -> {cells}")
+    publish_time = cells[0].strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?", publish_time):
+        raise RuntimeError(f"文件发布时间解析失败: {subject} -> {publish_time!r}")
     date_str = cells[-1].strip()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
         raise RuntimeError(f"文件 Last Available Date 解析失败: {subject} -> {date_str!r}")
+    logger.info("[下载] 文件页面发布时间: %s -> %s (HK Time)", subject, publish_time)
 
     await dumper.capture(page, f"06_row_{safe_name}")
     async with page.expect_download(timeout=60_000) as download_info:
@@ -610,6 +614,7 @@ async def _download_one(
 
     return {
         "subject": subject,
+        "publish_time": publish_time,
         "date": date_str,
         "path": str(dest),
         "bytes": size,
@@ -868,7 +873,8 @@ def _notify(success: bool, result: dict | None, error: BaseException | None) -> 
             )
         for r in result["results"]:
             lines.append(
-                f"  - {r['subject']} {r['date']}: {r['path']} ({r['bytes']} 字节)"
+                f"  - {r['subject']} {r['date']} (发布 {r.get('publish_time', '?')} HKT): "
+                f"{r['path']} ({r['bytes']} 字节)"
             )
             for remote in r.get("sftp") or []:
                 lines.append(f"      -> SFTP {remote}")
