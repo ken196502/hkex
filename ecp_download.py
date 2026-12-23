@@ -622,6 +622,25 @@ def _output_dir() -> Path:
     return Path(value)
 
 
+async def _headed_user_agent(browser: Browser) -> str:
+    """返回与有头模式一致的 User-Agent，去掉无头模式特有的 HeadlessChrome 标记。
+
+    HKEX 的 SSO / ECP 对 HeadlessChrome UA 与有头 Chrome/Edge UA 行为不同
+    （无头模式会失败、有头模式正常），因此两种模式统一使用有头 UA，
+    避免被站点按浏览器指纹区别对待。
+    """
+    probe = await browser.new_context()
+    try:
+        page = await probe.new_page()
+        ua = await page.evaluate("navigator.userAgent")
+    finally:
+        await probe.close()
+    fixed = ua.replace("HeadlessChrome/", "Chrome/")
+    if fixed != ua:
+        logger.info("[浏览器] 无头模式使用有头 UA: %s", fixed)
+    return fixed
+
+
 # ── 调试 dump（可选）──────────────────────────────────────────────────────────
 
 
@@ -784,9 +803,11 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             )
             logger.info("[浏览器] Edge 启动成功")
 
+        user_agent = await _headed_user_agent(browser)
         context = await browser.new_context(
             viewport={"width": 1440, "height": 1010},
             accept_downloads=True,
+            user_agent=user_agent,
         )
         page = await context.new_page()
         if dumper.enabled:
