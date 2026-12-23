@@ -622,23 +622,21 @@ def _output_dir() -> Path:
     return Path(value)
 
 
-async def _headed_user_agent(browser: Browser) -> str:
-    """返回与有头模式一致的 User-Agent，去掉无头模式特有的 HeadlessChrome 标记。
+def _headed_user_agent(channel: str, version: str) -> str:
+    """构造与有头模式一致的 User-Agent，去掉无头模式特有的 HeadlessChrome 标记。
 
     HKEX 的 SSO / ECP 对 HeadlessChrome UA 与有头 Chrome/Edge UA 行为不同
-    （无头模式会失败、有头模式正常），因此两种模式统一使用有头 UA，
-    避免被站点按浏览器指纹区别对待。
+    （无头模式会失败、有头模式正常），因此两种模式统一使用有头 UA。
+    纯字符串构造，不额外创建 context/page，避免生产环境 Chrome 在该步卡死。
     """
-    probe = await browser.new_context()
-    try:
-        page = await probe.new_page()
-        ua = await page.evaluate("navigator.userAgent")
-    finally:
-        await probe.close()
-    fixed = ua.replace("HeadlessChrome/", "Chrome/")
-    if fixed != ua:
-        logger.info("[浏览器] 无头模式使用有头 UA: %s", fixed)
-    return fixed
+    major = version.split(".")[0]
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+    if channel == "msedge":
+        ua += f" Edg/{major}.0.0.0"
+    return ua
 
 
 # ── 调试 dump（可选）──────────────────────────────────────────────────────────
@@ -790,20 +788,23 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     try:
         playwright = await async_playwright().start()
         try:
+            browser_channel = "chrome"
             browser = await playwright.chromium.launch(
-                channel="chrome", headless=headless,
+                channel=browser_channel, headless=headless,
                 args=["--disable-popup-blocking"],
             )
             logger.info("[浏览器] Chrome 启动成功")
         except Exception as exc:
             logger.warning("[浏览器] Chrome 启动失败（%s），改用 Edge", exc)
+            browser_channel = "msedge"
             browser = await playwright.chromium.launch(
-                channel="msedge", headless=headless,
+                channel=browser_channel, headless=headless,
                 args=["--disable-popup-blocking"],
             )
             logger.info("[浏览器] Edge 启动成功")
 
-        user_agent = await _headed_user_agent(browser)
+        user_agent = _headed_user_agent(browser_channel, browser.version)
+        logger.info("[浏览器] 使用 UA: %s", user_agent)
         context = await browser.new_context(
             viewport={"width": 1440, "height": 1010},
             accept_downloads=True,
